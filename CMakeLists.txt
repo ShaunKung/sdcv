@@ -155,5 +155,6 @@ if (BUILD_TESTS)
   add_sdcv_shell_test(t_return_code)
   add_sdcv_shell_test(t_multiple_results)
   add_sdcv_shell_test(t_newlines_in_ifo)
+  add_sdcv_shell_test(t_html_markup)
 
 endif (BUILD_TESTS)

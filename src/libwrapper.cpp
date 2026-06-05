@@ -26,6 +26,7 @@
 #include <cstdio> //for popen
 #include <map>
 #include <memory>
+#include <vector>
 
 #include <glib/gi18n.h>
 
@@ -46,6 +47,446 @@ static const char *TRANSCRIPTION_VISFMT = ESC_BOLD;
 static const char *EXAMPLE_VISFMT = ESC_LIGHT_GRAY;
 static const char *KREF_VISFMT = ESC_BOLD;
 static const char *ABR_VISFMT = ESC_GREEN;
+
+static std::string ascii_lower(std::string str)
+{
+    for (char &ch : str)
+        ch = g_ascii_tolower(ch);
+    return str;
+}
+
+static void strip_trailing_inline_space(std::string &str)
+{
+    while (!str.empty() && (str.back() == ' ' || str.back() == '\t' || str.back() == '\r'))
+        str.pop_back();
+}
+
+static void append_newline(std::string &str)
+{
+    strip_trailing_inline_space(str);
+    if (!str.empty() && str.back() != '\n')
+        str += '\n';
+}
+
+static bool append_unicode(std::string &str, guint32 codepoint)
+{
+    if (codepoint == 0xa0) {
+        str += ' ';
+        return true;
+    }
+    if (!g_unichar_validate(codepoint))
+        return false;
+
+    gchar buf[6];
+    const gint len = g_unichar_to_utf8(codepoint, buf);
+    str.append(buf, len);
+    return true;
+}
+
+static bool parse_numeric_entity(const std::string &entity, guint32 &codepoint)
+{
+    if (entity.size() < 2 || entity[0] != '#')
+        return false;
+
+    guint32 value = 0;
+    size_t pos = 1;
+    const bool hex = pos < entity.size() && (entity[pos] == 'x' || entity[pos] == 'X');
+    if (hex)
+        ++pos;
+    if (pos == entity.size())
+        return false;
+
+    for (; pos < entity.size(); ++pos) {
+        gint digit;
+        if (hex) {
+            digit = g_ascii_xdigit_value(entity[pos]);
+            if (digit < 0)
+                return false;
+            value = value * 16 + digit;
+        } else {
+            if (!g_ascii_isdigit(entity[pos]))
+                return false;
+            value = value * 10 + (entity[pos] - '0');
+        }
+    }
+
+    codepoint = value;
+    return true;
+}
+
+static size_t append_html_entity(const char *p, std::string &res)
+{
+    const char *semi = nullptr;
+    for (const char *q = p + 1; *q && q - p <= 32; ++q) {
+        if (*q == ';') {
+            semi = q;
+            break;
+        }
+    }
+    if (!semi)
+        return 0;
+
+    const std::string entity = ascii_lower(std::string(p + 1, semi - p - 1));
+    guint32 codepoint;
+    if (parse_numeric_entity(entity, codepoint)) {
+        if (!append_unicode(res, codepoint))
+            return 0;
+        return semi - p + 1;
+    }
+
+    static const std::map<std::string, const char *> entities = {
+        { "amp", "&" },
+        { "apos", "'" },
+        { "bull", "*" },
+        { "copy", "(c)" },
+        { "emsp", " " },
+        { "ensp", " " },
+        { "gt", ">" },
+        { "hellip", "..." },
+        { "laquo", "\"" },
+        { "ldquo", "\"" },
+        { "lsaquo", "'" },
+        { "lsquo", "'" },
+        { "lt", "<" },
+        { "mdash", "-" },
+        { "middot", "." },
+        { "nbsp", " " },
+        { "ndash", "-" },
+        { "quot", "\"" },
+        { "raquo", "\"" },
+        { "rdquo", "\"" },
+        { "reg", "(R)" },
+        { "rsaquo", "'" },
+        { "rsquo", "'" },
+        { "thinsp", " " },
+        { "trade", "(TM)" },
+    };
+
+    const auto found = entities.find(entity);
+    if (found == entities.end())
+        return 0;
+
+    res += found->second;
+    return semi - p + 1;
+}
+
+static std::string trim_ascii(const std::string &str)
+{
+    size_t begin = 0;
+    size_t end = str.size();
+    while (begin < end && g_ascii_isspace(str[begin]))
+        ++begin;
+    while (end > begin && g_ascii_isspace(str[end - 1]))
+        --end;
+    return str.substr(begin, end - begin);
+}
+
+static bool parse_hex_byte(const std::string &str, size_t pos, gint &value)
+{
+    if (pos + 1 >= str.size())
+        return false;
+
+    const gint high = g_ascii_xdigit_value(str[pos]);
+    const gint low = g_ascii_xdigit_value(str[pos + 1]);
+    if (high < 0 || low < 0)
+        return false;
+
+    value = high * 16 + low;
+    return true;
+}
+
+static const char *html_color_sgr_code(const std::string &value)
+{
+    std::string color = trim_ascii(ascii_lower(value));
+    if (color.size() >= 2 && ((color.front() == '\'' && color.back() == '\'') || (color.front() == '"' && color.back() == '"')))
+        color = trim_ascii(color.substr(1, color.size() - 2));
+
+    if (color == "blue" || color == "navy" || color == "#000080" || color == "#000090" || color == "#0000cc" || color == "#0000ff")
+        return "34";
+    if (color == "green" || color == "#007000" || color == "#008000" || color == "#009100" || color == "#00ff00")
+        return "32";
+    if (color == "red" || color == "maroon" || color == "#800000" || color == "#ff0000")
+        return "31";
+    if (color == "gray" || color == "grey" || color == "silver" || color == "#808080" || color == "#909090" || color == "#c0c0c0")
+        return "37";
+    if (color == "yellow" || color == "#ffff00")
+        return "33";
+    if (color == "magenta" || color == "purple" || color == "#800080" || color == "#ff00ff")
+        return "35";
+    if (color == "cyan" || color == "aqua" || color == "#00ffff")
+        return "36";
+
+    if (color.size() == 7 && color[0] == '#') {
+        gint red, green, blue;
+        if (!parse_hex_byte(color, 1, red) || !parse_hex_byte(color, 3, green) || !parse_hex_byte(color, 5, blue))
+            return nullptr;
+        if (red == 0 && green == 0 && blue == 0)
+            return nullptr;
+
+        const gint max = red > green ? (red > blue ? red : blue) : (green > blue ? green : blue);
+        const gint min = red < green ? (red < blue ? red : blue) : (green < blue ? green : blue);
+        if (max - min <= 32)
+            return max >= 96 ? "37" : nullptr;
+        if (red >= green && red >= blue)
+            return green > 160 ? "33" : "31";
+        if (green >= red && green >= blue)
+            return blue > 160 ? "36" : "32";
+        return red > 160 ? "35" : "34";
+    }
+
+    return nullptr;
+}
+
+static std::string html_attribute_value(const std::string &tag, const char *attr)
+{
+    const std::string lower_tag = ascii_lower(tag);
+    const std::string lower_attr = ascii_lower(attr);
+    size_t pos = 0;
+    while ((pos = lower_tag.find(lower_attr, pos)) != std::string::npos) {
+        if (pos > 0 && (g_ascii_isalnum(lower_tag[pos - 1]) || lower_tag[pos - 1] == '-' || lower_tag[pos - 1] == ':')) {
+            pos += lower_attr.size();
+            continue;
+        }
+
+        size_t value_begin = pos + lower_attr.size();
+        while (value_begin < tag.size() && g_ascii_isspace(tag[value_begin]))
+            ++value_begin;
+        if (value_begin >= tag.size() || tag[value_begin] != '=') {
+            pos += lower_attr.size();
+            continue;
+        }
+
+        ++value_begin;
+        while (value_begin < tag.size() && g_ascii_isspace(tag[value_begin]))
+            ++value_begin;
+        if (value_begin >= tag.size())
+            return "";
+
+        if (tag[value_begin] == '\'' || tag[value_begin] == '"') {
+            const char quote = tag[value_begin++];
+            const size_t value_end = tag.find(quote, value_begin);
+            return value_end == std::string::npos ? tag.substr(value_begin) : tag.substr(value_begin, value_end - value_begin);
+        }
+
+        size_t value_end = value_begin;
+        while (value_end < tag.size() && !g_ascii_isspace(tag[value_end]))
+            ++value_end;
+        return tag.substr(value_begin, value_end - value_begin);
+    }
+
+    return "";
+}
+
+static std::string html_style_color(const std::string &style)
+{
+    const std::string lower_style = ascii_lower(style);
+    size_t pos = 0;
+    while ((pos = lower_style.find("color", pos)) != std::string::npos) {
+        if (pos > 0 && (g_ascii_isalnum(lower_style[pos - 1]) || lower_style[pos - 1] == '-')) {
+            pos += sizeof("color") - 1;
+            continue;
+        }
+
+        size_t value_begin = pos + sizeof("color") - 1;
+        while (value_begin < style.size() && g_ascii_isspace(style[value_begin]))
+            ++value_begin;
+        if (value_begin >= style.size() || style[value_begin] != ':') {
+            pos += sizeof("color") - 1;
+            continue;
+        }
+
+        ++value_begin;
+        while (value_begin < style.size() && g_ascii_isspace(style[value_begin]))
+            ++value_begin;
+        size_t value_end = value_begin;
+        while (value_end < style.size() && style[value_end] != ';')
+            ++value_end;
+        return style.substr(value_begin, value_end - value_begin);
+    }
+
+    return "";
+}
+
+enum HtmlStyleKind {
+    HTML_STYLE_BOLD,
+    HTML_STYLE_ITALIC,
+    HTML_STYLE_FONT_COLOR,
+    HTML_STYLE_SPAN_COLOR,
+};
+
+struct HtmlStyle {
+    HtmlStyleKind kind;
+    const char *color_code;
+};
+
+static bool remove_html_style(std::vector<HtmlStyle> &styles, HtmlStyleKind kind)
+{
+    for (auto it = styles.end(); it != styles.begin();) {
+        --it;
+        if (it->kind == kind) {
+            styles.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void append_current_html_style(std::string &res, const std::vector<HtmlStyle> &styles)
+{
+    bool bold = false;
+    bool italic = false;
+    const char *color_code = nullptr;
+
+    for (const HtmlStyle &style : styles) {
+        switch (style.kind) {
+        case HTML_STYLE_BOLD:
+            bold = true;
+            break;
+        case HTML_STYLE_ITALIC:
+            italic = true;
+            break;
+        case HTML_STYLE_FONT_COLOR:
+        case HTML_STYLE_SPAN_COLOR:
+            color_code = style.color_code;
+            break;
+        }
+    }
+
+    if (!bold && !italic && !color_code) {
+        res += ESC_END;
+        return;
+    }
+
+    res += "\033[0";
+    if (color_code) {
+        res += ";";
+        res += color_code;
+    }
+    if (bold)
+        res += ";1";
+    if (italic)
+        res += ";3";
+    res += "m";
+}
+
+static std::string html_tag_name(const char *begin, const char *end, bool &closing)
+{
+    while (begin < end && g_ascii_isspace(*begin))
+        ++begin;
+    closing = begin < end && *begin == '/';
+    if (closing)
+        ++begin;
+    while (begin < end && g_ascii_isspace(*begin))
+        ++begin;
+
+    const char *name_begin = begin;
+    while (begin < end && (g_ascii_isalnum(*begin) || *begin == '-' || *begin == ':'))
+        ++begin;
+
+    return ascii_lower(std::string(name_begin, begin - name_begin));
+}
+
+static std::string html2text(const char *p, bool colorize_output)
+{
+    std::string res;
+    std::vector<HtmlStyle> styles;
+    for (; *p; ++p) {
+        if (*p == '&') {
+            const size_t consumed = append_html_entity(p, res);
+            if (consumed) {
+                p += consumed - 1;
+                continue;
+            }
+        }
+
+        if (static_cast<unsigned char>(p[0]) == 0xc2 && static_cast<unsigned char>(p[1]) == 0xa0) {
+            res += ' ';
+            ++p;
+            continue;
+        }
+
+        if (*p != '<') {
+            res += *p;
+            continue;
+        }
+
+        const char *next = strchr(p, '>');
+        if (!next) {
+            res += *p;
+            continue;
+        }
+
+        bool closing = false;
+        const std::string tag(p + 1, next - p - 1);
+        const std::string name = html_tag_name(p + 1, next, closing);
+        if (name == "br" || name == "hr") {
+            append_newline(res);
+        } else if (name == "p" || name == "div" || name == "tr" || name == "table" || name == "ol" || name == "ul") {
+            append_newline(res);
+        } else if (name == "li") {
+            append_newline(res);
+            if (!closing)
+                res += "- ";
+        } else if (name == "b" || name == "strong") {
+            if (colorize_output) {
+                if (closing)
+                    remove_html_style(styles, HTML_STYLE_BOLD);
+                else
+                    styles.push_back({ HTML_STYLE_BOLD, nullptr });
+                append_current_html_style(res, styles);
+            }
+        } else if (name == "i" || name == "em") {
+            if (colorize_output) {
+                if (closing)
+                    remove_html_style(styles, HTML_STYLE_ITALIC);
+                else
+                    styles.push_back({ HTML_STYLE_ITALIC, nullptr });
+                append_current_html_style(res, styles);
+            }
+        } else if (name == "tt" || name == "code") {
+            if (colorize_output) {
+                if (closing)
+                    remove_html_style(styles, HTML_STYLE_BOLD);
+                else
+                    styles.push_back({ HTML_STYLE_BOLD, nullptr });
+                append_current_html_style(res, styles);
+            }
+        } else if (name == "font") {
+            if (colorize_output) {
+                if (closing) {
+                    if (remove_html_style(styles, HTML_STYLE_FONT_COLOR))
+                        append_current_html_style(res, styles);
+                } else {
+                    const char *color_code = html_color_sgr_code(html_attribute_value(tag, "color"));
+                    if (color_code) {
+                        styles.push_back({ HTML_STYLE_FONT_COLOR, color_code });
+                        append_current_html_style(res, styles);
+                    }
+                }
+            }
+        } else if (name == "span") {
+            if (colorize_output) {
+                if (closing) {
+                    if (remove_html_style(styles, HTML_STYLE_SPAN_COLOR))
+                        append_current_html_style(res, styles);
+                } else {
+                    const char *color_code = html_color_sgr_code(html_style_color(html_attribute_value(tag, "style")));
+                    if (color_code) {
+                        styles.push_back({ HTML_STYLE_SPAN_COLOR, color_code });
+                        append_current_html_style(res, styles);
+                    }
+                }
+            }
+        }
+
+        p = next;
+    }
+
+    if (colorize_output && !styles.empty())
+        res += ESC_END;
+    strip_trailing_inline_space(res);
+    return res;
+}
 
 static std::string xdxf2text(const char *p, bool colorize_output)
 {
@@ -143,7 +584,6 @@ static std::string parse_data(const gchar *data, bool colorize_output)
     p += sizeof(guint32);
     while (guint32(p - data) < data_size) {
         switch (*p++) {
-        case 'h': // HTML data
         case 'w': // WikiMedia markup data
         case 'm': // plain text, utf-8
         case 'l': // not utf-8, some other locale encoding, discouraged, need more work...
@@ -152,6 +592,16 @@ static std::string parse_data(const gchar *data, bool colorize_output)
                 res += "\n";
                 m_str = g_strndup(p, sec_size);
                 res += m_str;
+                g_free(m_str);
+            }
+            sec_size++;
+            break;
+        case 'h': // HTML data
+            sec_size = strlen(p);
+            if (sec_size) {
+                res += "\n";
+                m_str = g_strndup(p, sec_size);
+                res += html2text(m_str, colorize_output);
                 g_free(m_str);
             }
             sec_size++;
@@ -210,7 +660,7 @@ void Library::SimpleLookup(const std::string &str, TSearchResultList &res_list)
                     TSearchResult(dict_name(idict),
                                   poGetWord(wordIdx, idict),
                                   parse_data(poGetWordData(wordIdx, idict),
-                                             colorize_output_)));
+                                             colorize_output_ && !json_)));
     }
 }
 

@@ -1,0 +1,118 @@
+#!/bin/sh
+
+set -e
+
+PATH_TO_SDCV="$1"
+
+unset SDCV_PAGER
+unset STARDICT_DATA_DIR
+
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR"' EXIT HUP INT TERM
+
+DICT_DIR="$TMP_DIR/stardict-html-test-2.4.2"
+mkdir -p "$DICT_DIR"
+
+HTML='<HR><B>htmlword</B><BR><I>adj.</I><BR>one &amp; two<BR><FONT COLOR="#000090"><b>linked</b> still-blue</FONT> <SPAN STYLE="COLOR:#007000"><I>green italic</I> green plain</SPAN> <A HREF="bword://target">target</A><OL><LI>first&nbsp;item</LI></OL>'
+
+{
+    printf "StarDict's dict ifo file\n"
+    printf "version=2.4.2\n"
+    printf "wordcount=1\n"
+    printf "idxfilesize=17\n"
+    printf "bookname=HTML Test\n"
+    printf "sametypesequence=h\n"
+} > "$DICT_DIR/html.ifo"
+
+printf 'htmlword\000\000\000\000\000\000\000\000\364' > "$DICT_DIR/html.idx"
+printf '%s' "$HTML" > "$DICT_DIR/html.dict"
+
+ESC=$(printf '\033')
+BOLD=$(printf '\033[0;1m')
+ITALIC=$(printf '\033[0;3m')
+END=$(printf '\033[0m')
+BLUE=$(printf '\033[0;34m')
+BLUE_BOLD=$(printf '\033[0;34;1m')
+GREEN=$(printf '\033[0;32m')
+GREEN_ITALIC=$(printf '\033[0;32;3m')
+
+RESULT=$("$PATH_TO_SDCV" -n -x --data-dir="$TMP_DIR" -u "HTML Test" htmlword)
+
+case "$RESULT" in
+    *"<HR>"*|*"<B>"*|*"</B>"*|*"<BR>"*|*"<I>"*|*"</I>"*|*"<FONT"*|*"</FONT>"*|*"<A "*|*"</A>"*|*"&amp;"*|*"&nbsp;"*)
+        echo "HTML markup leaked into output:" >&2
+        echo "$RESULT" >&2
+        exit 1
+        ;;
+esac
+
+case "$RESULT" in
+    *"$ESC"*)
+        echo "ANSI escape leaked into plain output:" >&2
+        echo "$RESULT" >&2
+        exit 1
+        ;;
+esac
+
+case "$RESULT" in
+    *"one & two"*"linked still-blue green italic green plain target"*"- first item"*)
+        ;;
+    *)
+        echo "HTML text was not rendered as expected:" >&2
+        echo "$RESULT" >&2
+        exit 1
+        ;;
+esac
+
+COLOR_RESULT=$("$PATH_TO_SDCV" -n -x --color --data-dir="$TMP_DIR" -u "HTML Test" htmlword)
+
+case "$COLOR_RESULT" in
+    *"$BOLD"*"htmlword"*"$ITALIC"*"adj."*)
+        ;;
+    *)
+        echo "Expected bold and italic ANSI styles in color output:" >&2
+        echo "$COLOR_RESULT" >&2
+        exit 1
+        ;;
+esac
+
+case "$COLOR_RESULT" in
+    *"$BLUE_BOLD"*"linked"*"$BLUE"*" still-blue"*)
+        ;;
+    *)
+        echo "Expected font color to survive nested bold close:" >&2
+        echo "$COLOR_RESULT" >&2
+        exit 1
+        ;;
+esac
+
+case "$COLOR_RESULT" in
+    *"$GREEN_ITALIC"*"green italic"*"$GREEN"*" green plain"*)
+        ;;
+    *)
+        echo "Expected span color to survive nested italic close:" >&2
+        echo "$COLOR_RESULT" >&2
+        exit 1
+        ;;
+esac
+
+JSON_RESULT=$("$PATH_TO_SDCV" -n -x --json --color --data-dir="$TMP_DIR" -u "HTML Test" htmlword)
+
+case "$JSON_RESULT" in
+    *"$ESC"*|*"\\u001b"*)
+        echo "ANSI escape leaked into JSON output:" >&2
+        echo "$JSON_RESULT" >&2
+        exit 1
+        ;;
+esac
+
+case "$JSON_RESULT" in
+    *"linked still-blue green italic green plain target"*)
+        exit 0
+        ;;
+    *)
+        echo "JSON text was not rendered as expected:" >&2
+        echo "$JSON_RESULT" >&2
+        exit 1
+        ;;
+esac
