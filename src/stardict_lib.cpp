@@ -65,6 +65,15 @@ static inline gint stardict_strcmp(const gchar *s1, const gchar *s2)
         return a;
 }
 
+static inline gboolean pattern_match_string(GPatternSpec *pspec, const gchar *string)
+{
+#if GLIB_CHECK_VERSION(2, 70, 0)
+    return g_pattern_spec_match_string(pspec, string);
+#else
+    return g_pattern_match_string(pspec, string);
+#endif
+}
+
 static void unicode_strdown(gunichar *str)
 {
     while (*str) {
@@ -989,7 +998,7 @@ bool Dict::LookupWithRule(GPatternSpec *pspec, glong *aIndex, int iBuffLen)
     int iIndexCount = 0;
 
     for (guint32 i = 0; i < narticles() && iIndexCount < (iBuffLen - 1); i++)
-        if (g_pattern_spec_match_string(pspec, get_key(i)))
+        if (pattern_match_string(pspec, get_key(i)))
             aIndex[iIndexCount++] = i;
 
     aIndex[iIndexCount] = -1; // -1 is the end.
